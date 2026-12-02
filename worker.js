@@ -137,20 +137,22 @@ async function scanPublicChannel(input) {
   if (!/^[a-zA-Z0-9_]{5,32}$/.test(name)) throw new Error("Нужен публичный @username или ссылка вида https://t.me/username.");
   const all = new Map();
   let before = "";
+  let checkedPages = 0;
   for (let page=0; page<10; page++) {
     const url = "https://t.me/s/"+encodeURIComponent(name)+(before ? "?before="+encodeURIComponent(before) : "");
     const res = await fetch(url,{headers:{"user-agent":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36","accept":"text/html,application/xhtml+xml"}});
     if (!res.ok) {
-      if (page===0) throw new Error("Telegram вернул HTTP "+res.status+" для публичной страницы. Проверь username и доступность страницы без входа.");
+      if (page===0) throw new Error("Telegram вернул HTTP "+res.status+" для публичной страницы. Проверь username и открывается ли страница без входа.");
       break;
     }
     const html = await res.text();
+    checkedPages++;
     const posts = extractPublicPosts(html);
     if (!posts.length) {
       if (page===0) {
         const title = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1];
         const pageTitle = title ? htmlText(title) : "";
-        throw new Error("Telegram открыл страницу, но не отдал сообщения в публичной ленте"+(pageTitle ? " («"+pageTitle.slice(0,100)+"»)":"")+". Если это группа, Telegram может показывать её публичную карточку, но не выдавать историю через веб-просмотр.");
+        throw new Error("Telegram открыл @"+name+", но не отдал публикации в формате публичной веб-ленты"+(pageTitle ? " («"+pageTitle.slice(0,100)+"»)":"")+". Если это группа, приложение Telegram может показывать предпросмотр, а веб-страница не отдаёт историю — тогда этим способом её получить нельзя.");
       }
       break;
     }
@@ -161,8 +163,8 @@ async function scanPublicChannel(input) {
     before = String(oldest);
   }
   const posts = [...all.values()].sort((a,b)=>Number(a.post.split("/").pop())-Number(b.post.split("/").pop()));
-  if (!posts.length) throw new Error("В публичной ленте не найдено текстовых сообщений.");
-  return {name,posts};
+  if (!posts.length) throw new Error("В публичной веб-ленте @"+name+" не найдено текстовых публикаций.");
+  return {name,posts,checkedPages};
 }
 async function runPublicScan(env, userId, target) {
   const {name,posts} = await scanPublicChannel(target);
