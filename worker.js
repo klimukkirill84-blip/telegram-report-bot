@@ -118,23 +118,50 @@ function decodeHtml(s) {
 function htmlText(s) {
   return decodeHtml(String(s).replace(/<br\s*\/?\s*>/gi,"\n").replace(/<\/(p|div|blockquote)>/gi,"\n").replace(/<[^>]*>/g," ")).replace(/[ \t]+/g," ").replace(/\n\s+/g,"\n").trim();
 }
-async function scanPublicChannel(username) {
-  const name = username.replace(/^@/,"").replace(/^https?:\/\/(www\.)?t\.me\//i,"").split(/[/?#]/)[0];
-  if (!/^[a-zA-Z0-9_]{5,32}$/.test(name)) throw new Error("Пришли публичный @username канала.");
-  const res = await fetch("https://t.me/s/"+encodeURIComponent(name), {headers:{"user-agent":"Mozilla/5.0"}});
-  if (!res.ok) throw new Error("Публичная страница канала недоступна (HTTP "+res.status+"). Это не доказывает удаление: канал может быть закрыт или ограничен.");
-  const html = await res.text();
-  if (/tgme_page_icon_photo|tgme_page_title/.test(html) === false || /If you have Telegram, you can contact/.test(html) && !/tgme_widget_message_wrap/.test(html)) {
-    throw new Error("Не удалось прочитать публичную ленту. Возможно, это личный аккаунт, закрытая группа или канал.");
-  }
-  const blocks = [...html.matchAll(/<div[^>]*class="[^"]*tgme_widget_message_wrap[^"]*"[^>]*>[\s\S]*?(?=<div[^>]*class="[^"]*tgme_widget_message_wrap|<\/section>|$)/gi)].map(x=>x[0]).slice(-50);
+function extractPublicPosts(html) {
+  const blocks = [...html.matchAll(/<div\b(?=[^>]*class=["'][^"']*tgme_widget_message_wrap[^"']*["'])[^>]*>[\s\S]*?(?=<div\b(?=[^>]*class=["'][^"']*tgme_widget_message_wrap[^"']*["'])|<\/section>|$)/gi)].map(x=>x[0]);
   const posts = [];
   for (const block of blocks) {
-    const post = block.match(/data-post="([^"]+)"/i)?.[1] || block.match(/href="https?:\/\/t\.me\/([a-zA-Z0-9_]+\/\d+)"/i)?.[1];
-    const raw = [...block.matchAll(/<div[^>]*class="[^"]*tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/gi)].map(x=>htmlText(x[1])).join("\n");
+    const post = block.match(/\bdata-post=["']([^"']+)["']/i)?.[1]
+      || block.match(/href=["']https?:\/\/t\.me\/([a-zA-Z0-9_]+\/\d+)["']/i)?.[1];
+    const raw = [...block.matchAll(/<div\b(?=[^>]*class=["'][^"']*tgme_widget_message_text[^"']*["'])[^>]*>([\s\S]*?)<\/div>/gi)]
+      .map(x=>htmlText(x[1])).filter(Boolean).join("\n");
     if (post && raw) posts.push({post,text:raw});
   }
-  if (!posts.length) throw new Error("Публичные текстовые публикации не найдены. Канал может быть пустым, закрытым или недоступным для предпросмотра.");
+  return posts;
+}
+async function scanPublicChannel(input) {
+  let value = String(input || "").trim().replace(/^https?:\/\/(www\.)?t\.me\//i,"").replace(/^@/,"");
+  value = value.split(/[?#]/)[0].replace(/^s\//i,"").replace(/\/+$/,"");
+  const name = value.split("/")[0];
+  if (!/^[a-zA-Z0-9_]{5,32}$/.test(name)) throw new Error("Нужен публичный @username или ссылка вида https://t.me/username.");
+  const all = new Map();
+  let before = "";
+  for (let page=0; page<10; page++) {
+    const url = "https://t.me/s/"+encodeURIComponent(name)+(before ? "?before="+encodeURIComponent(before) : "");
+    const res = await fetch(url,{headers:{"user-agent":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36","accept":"text/html,application/xhtml+xml"}});
+    if (!res.ok) {
+      if (page===0) throw new Error("Telegram вернул HTTP "+res.status+" для публичной страницы. Проверь username и доступность страницы без входа.");
+      break;
+    }
+    const html = await res.text();
+    const posts = extractPublicPosts(html);
+    if (!posts.length) {
+      if (page===0) {
+        const title = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1];
+        const pageTitle = title ? htmlText(title) : "";
+        throw new Error("Telegram открыл страницу, но не отдал сообщения в публичной ленте"+(pageTitle ? " («"+pageTitle.slice(0,100)+"»)":"")+". Если это группа, Telegram может показывать её публичную карточку, но не выдавать историю через веб-просмотр.");
+      }
+      break;
+    }
+    for (const post of posts) all.set(post.post,post);
+    const ids = posts.map(p=>Number(p.post.split("/").pop())).filter(Number.isFinite);
+    const oldest = ids.length ? Math.min(...ids) : 0;
+    if (!oldest || posts.length < 20 || oldest===Number(before)) break;
+    before = String(oldest);
+  }
+  const posts = [...all.values()].sort((a,b)=>Number(a.post.split("/").pop())-Number(b.post.split("/").pop()));
+  if (!posts.length) throw new Error("В публичной ленте не найдено текстовых сообщений.");
   return {name,posts};
 }
 async function runPublicScan(env, userId, target) {
