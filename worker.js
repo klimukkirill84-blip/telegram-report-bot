@@ -155,7 +155,8 @@ async function runPublicScan(env, userId, target) {
   out += "\n\nПроверена только доступная публичная лента (до 50 последних постов). Это поиск признаков по правилам, не полный архив и не окончательный вывод о нарушении.";
   await send(env,userId,out);
 }
-\nasync function handle(env,m) {
+
+async function handle(env,m) {
   const id=m.chat.id, text=getText(m).trim(), cmd=text.split(/\s+/)[0].split("@")[0].toLowerCase();
   if(cmd==="/start" || cmd==="/help") {
     if(m.chat.type==="private" && env.DB) await env.DB.prepare("INSERT OR IGNORE INTO bot_owners(user_id,created_at) VALUES(?,?)").bind(String(m.from.id),new Date().toISOString()).run();
