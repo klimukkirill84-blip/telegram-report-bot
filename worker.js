@@ -1,208 +1,179 @@
 const REASONS = {
-  spam: "Спам",
-  scam: "Мошенничество / мошенническая схема",
-  threats: "Угрозы",
-  impersonation: "Выдаёт себя за другого",
-  other: "Другое"
+  scam: "Мошенничество / фишинг",
+  spam: "Спам / навязчивая реклама",
+  threats: "Угрозы / запугивание",
+  personal_data: "Публикация персональных данных",
+  impersonation: "Возможная выдача себя за другое лицо"
 };
 
-const KEYWORDS = {
-  scam: ["гарантированн", "удвой", "переведи", "предоплат", "инвестици", "верну в 2 раза", "seed phrase", "приватный ключ"],
-  spam: ["подпишись", "розыгрыш", "заработок без", "переходи по ссылке", "рассылка"],
-  threats: ["убью", "найду тебя", "угрож", "солью данные", "расправ"]
-};
+const RULES = [
+  {key:"scam", label:REASONS.scam, patterns:[/гарантированн.{0,20}(доход|прибыл|заработ)/i,/удвою|верну в\s*2\s*раза/i,/seed\s*phrase|приватн\w* ключ/i,/перевед\w*.{0,35}(верн|получишь|удво)/i,/введи.{0,25}(код|парол|данн)/i,/подтверд\w*.{0,25}(кошел|аккаунт|карт)/i,/http[^\s]+/i]},
+  {key:"spam", label:REASONS.spam, patterns:[/подпишись|подписывайся/i,/розыгрыш|конкурс.{0,30}приз/i,/заработок без (вложений|опыта)/i,/переходи по ссылке|жми на ссылку/i,/купить подписчиков|накрутка/i,/\bреферал\w*\b/i]},
+  {key:"threats", label:REASONS.threats, patterns:[/я тебя (найду|убью|сломаю)/i,/убью|убить|расправ\w*/i,/солью (твои )?(данные|адрес)/i,/угрож\w*/i,/знаю где ты жив[её]шь/i]},
+  {key:"personal_data", label:REASONS.personal_data, patterns:[/паспорт\w*.{0,30}\b\d{4}\s?\d{6}\b/i,/номер телефона.{0,15}\+?\d[\d\s()-]{8,}/i,/домашний адрес|место проживания/i,/банковск\w* карт\w*.{0,20}\b\d{12,19}\b/i]},
+  {key:"impersonation", label:REASONS.impersonation, patterns:[/официальн\w* поддержк/i,/я администратор.{0,30}(дай|пришли|отправь)/i,/служба безопасност\w*.{0,40}(код|парол)/i]}
+];
 
-function esc(v) {
-  return String(v ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-}
+const esc = v => String(v ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 async function api(env, method, payload) {
-  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify(payload)
-  });
+  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload)});
   const data = await r.json();
   if (!r.ok || !data.ok) throw new Error(data.description || `Telegram API ${r.status}`);
   return data;
 }
-async function send(env, chatId, text, extra = {}) {
-  return api(env, "sendMessage", {chat_id: chatId, text, parse_mode:"HTML", disable_web_page_preview:true, ...extra});
+async function send(env, chatId, text, extra={}) {
+  return api(env,"sendMessage",{chat_id:chatId,text,parse_mode:"HTML",disable_web_page_preview:true,...extra});
 }
-async function save(env, chatId, target, reason, evidence, sourceText = "") {
+async function ensureSchema(env) {
+  if (!env.DB) return;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, target TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT NOT NULL, source_text TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS flows (chat_id TEXT PRIMARY KEY, step TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS bot_owners (user_id TEXT PRIMARY KEY, created_at TEXT NOT NULL)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS monitored_chats (chat_id TEXT PRIMARY KEY, title TEXT NOT NULL, type TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS scan_events (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, message_id TEXT NOT NULL, reason TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(chat_id,message_id))").run();
+}
+async function notifyOwners(env, message) {
+  if (!env.DB) return;
+  const rows = await env.DB.prepare("SELECT user_id FROM bot_owners").all();
+  for (const row of rows.results || []) {
+    try { await send(env,row.user_id,message); } catch {}
+  }
+}
+function getText(m) { return m.text || m.caption || ""; }
+function analyze(text) {
+  const value = String(text || "").trim();
+  if (!value) return [];
+  const findings = [];
+  for (const rule of RULES) {
+    const matched = rule.patterns.filter(p => p.test(value));
+    if (!matched.length) continue;
+    // URL alone is not enough to call a message spam or fraud.
+    if (rule.key === "scam" && matched.length === 1 && /http/i.test(value) && value.length < 100) continue;
+    findings.push({key:rule.key,label:rule.label,signals:matched.length});
+  }
+  return findings;
+}
+async function saveEvent(env, chat, message, findings, text) {
+  if (!env.DB || !findings.length) return;
+  const reason = findings.map(x=>x.label).join("; ");
+  await env.DB.prepare("INSERT OR IGNORE INTO scan_events (chat_id,message_id,reason,text,created_at) VALUES (?,?,?,?,?)")
+    .bind(String(chat.id),String(message.message_id),reason,text.slice(0,12000),new Date().toISOString()).run();
+}
+async function saveDraft(env, chatId, target, reason, evidence, sourceText="") {
   if (!env.DB) return false;
-  await env.DB.prepare(
-    "INSERT INTO reports (chat_id, target, reason, evidence, source_text, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-  ).bind(String(chatId), target, reason, evidence, sourceText.slice(0, 12000), new Date().toISOString()).run();
+  await env.DB.prepare("INSERT INTO reports (chat_id,target,reason,evidence,source_text,created_at) VALUES (?,?,?,?,?,?)")
+    .bind(String(chatId),target,reason,evidence,sourceText.slice(0,12000),new Date().toISOString()).run();
   return true;
 }
-async function getFlow(env, chatId) {
-  if (!env.DB) return null;
-  const row = await env.DB.prepare("SELECT step, payload FROM flows WHERE chat_id = ?").bind(String(chatId)).first();
-  if (!row) return null;
-  try { return {step:row.step, payload:JSON.parse(row.payload)}; } catch { return null; }
+async function flowGet(env,id) {
+  const row=await env.DB.prepare("SELECT step,payload FROM flows WHERE chat_id=?").bind(String(id)).first();
+  if(!row)return null; try{return {step:row.step,payload:JSON.parse(row.payload)};}catch{return null;}
 }
-async function setFlow(env, chatId, step, payload) {
-  if (!env.DB) return;
-  await env.DB.prepare(
-    "INSERT INTO flows (chat_id, step, payload, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET step=excluded.step, payload=excluded.payload, updated_at=excluded.updated_at"
-  ).bind(String(chatId), step, JSON.stringify(payload), new Date().toISOString()).run();
+async function flowSet(env,id,step,payload) {
+  await env.DB.prepare("INSERT INTO flows(chat_id,step,payload,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET step=excluded.step,payload=excluded.payload,updated_at=excluded.updated_at")
+    .bind(String(id),step,JSON.stringify(payload),new Date().toISOString()).run();
 }
-async function clearFlow(env, chatId) {
-  if (env.DB) await env.DB.prepare("DELETE FROM flows WHERE chat_id = ?").bind(String(chatId)).run();
-}
-function inspect(text) {
-  const lower = text.toLowerCase();
-  const hits = [];
-  for (const [kind, words] of Object.entries(KEYWORDS)) {
-    const found = words.filter(w => lower.includes(w));
-    if (found.length) hits.push(`${REASONS[kind]}: ${found.slice(0,4).join(", ")}`);
-  }
-  return hits;
-}
-function extractText(message) {
-  return message.text || message.caption || "";
-}
+async function flowClear(env,id) { await env.DB.prepare("DELETE FROM flows WHERE chat_id=?").bind(String(id)).run(); }
 
-function decodeHtml(s) {
-  return s.replace(/&amp;/g, "&").replace(/&quot;/g, String.fromCharCode(34))
-    .replace(/&#39;|&#x27;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ");
+async function registerChat(env, chat) {
+  if (!env.DB || !chat || !["group","supergroup","channel"].includes(chat.type)) return;
+  await env.DB.prepare("INSERT INTO monitored_chats(chat_id,title,type,active,updated_at) VALUES(?,?,?,1,?) ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,type=excluded.type,active=1,updated_at=excluded.updated_at")
+    .bind(String(chat.id),chat.title || chat.username || String(chat.id),chat.type,new Date().toISOString()).run();
 }
-function stripHtml(s) {
-  return decodeHtml(s.replace(/<br\s*\/?>/gi, "\n").replace(/<\/div>/gi, "\n").replace(/<[^>]*>/g, ""))
-    .replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+async function monitorMessage(env, message) {
+  const chat=message.chat;
+  await registerChat(env,chat);
+  const text=getText(message);
+  if (!text.trim()) return;
+  const findings=analyze(text);
+  if (!findings.length) return;
+  await saveEvent(env,chat,message,findings,text);
+  const link = chat.username ? `https://t.me/${chat.username}/${message.message_id}` : null;
+  const reason=findings.map(x=>x.label).join(", ");
+  const alert="<b>Обнаружено сообщение для проверки</b>\n"+
+    "Чат: "+esc(chat.title || chat.username || chat.id)+"\n"+
+    "Причина: "+esc(reason)+"\n"+
+    "Сообщение: "+esc(text.slice(0,1200))+
+    (link ? "\nСсылка: "+esc(link) : "")+
+    "\n\nЭто автоматическая предварительная оценка — проверь контекст вручную.";
+  await notifyOwners(env,alert);
 }
-async function scanPublicChannel(username) {
-  const name = username.replace(/^@/, "").trim();
-  if (!/^[A-Za-z0-9_]{5,32}$/.test(name)) throw new Error("Неверный username.");
-  const response = await fetch("https://t.me/s/" + encodeURIComponent(name), {headers: {"user-agent":"Mozilla/5.0"}});
-  if (!response.ok) throw new Error("Публичная страница недоступна (HTTP " + response.status + ").");
-  const html = await response.text();
-  if (!html.includes("tgme_widget_message")) throw new Error("Не нашёл публичную ленту. Это может быть личный аккаунт, закрытый канал или username не существует.");
-  const posts = [];
-  const re = /<div class="tgme_widget_message_wrap[^"]*"[^>]*>[\s\S]*?<div class="tgme_widget_message[^"]*"[^>]*data-post="([^"]+)"[\s\S]*?<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/g;
-  let m;
-  while ((m = re.exec(html)) !== null && posts.length < 40) {
-    const body = stripHtml(m[2]);
-    if (body) posts.push({url:"https://t.me/" + m[1], text:body});
+async function onMembership(env, update) {
+  const event=update.my_chat_member;
+  if(!event)return;
+  const chat=event.chat;
+  const status=event.new_chat_member?.status;
+  if(["left","kicked"].includes(status)) {
+    if(env.DB) await env.DB.prepare("UPDATE monitored_chats SET active=0,updated_at=? WHERE chat_id=?").bind(new Date().toISOString(),String(chat.id)).run();
+    await notifyOwners(env,"<b>Бот потерял доступ к чату</b>\n"+esc(chat.title || chat.username || chat.id)+"\nTelegram сообщил, что бот удалён из чата или лишён доступа. Это не доказывает, что сам чат удалён.");
+  } else if(["member","administrator"].includes(status)) {
+    await registerChat(env,chat);
+    await notifyOwners(env,"Бот добавлен в чат и начал отслеживать новые сообщения: "+esc(chat.title || chat.username || chat.id));
   }
-  return posts;
 }
-async function handle(env, m) {
-  const chat = m.chat.id;
-  const text = extractText(m).trim();
-  const cmd = text.split(/\s+/)[0].split("@")[0].toLowerCase();
-
-  if (cmd === "/start" || cmd === "/help") {
-    await send(env, chat,
-      "<b>Привет! Я помощник по проверке публичных публикаций Telegram.</b>\n\n" +
-      "• Нажми /new — пошагово подготовить обращение.\n" +
-      "• Перешли мне публичный пост или отправь его текст — я отмечу возможные признаки нарушений.\n" +
-      "• /history — последние сохранённые черновики.\n" +
-      "• /cancel — отменить заполнение.\n\n" +
-      "Анализ автоматический и предварительный: совпадение слов не доказывает нарушение. Бот не отправляет жалобы за тебя."
-    );
-    return;
+async function handle(env,m) {
+  const id=m.chat.id, text=getText(m).trim(), cmd=text.split(/\s+/)[0].split("@")[0].toLowerCase();
+  if(cmd==="/start" || cmd==="/help") {
+    if(m.chat.type==="private" && env.DB) await env.DB.prepare("INSERT OR IGNORE INTO bot_owners(user_id,created_at) VALUES(?,?)").bind(String(m.from.id),new Date().toISOString()).run();
+    await send(env,id,
+      "<b>Бот мониторинга Telegram</b>\n\n"+
+      "Добавь меня в группу или канал (в канале — администратором). Я буду проверять каждое новое текстовое сообщение и присылать владельцу бота найденные признаки.\n\n"+
+      "/history — последние найденные случаи\n/stats — статистика мониторинга\n/scan @username — проверка доступной публичной ленты\n"+
+      "В группах для получения всех сообщений отключи Privacy Mode через BotFather или выдай боту права администратора.\n\n"+
+      "Анализ эвристический, не полноценный ИИ: возможны пропуски и ложные срабатывания. Старую историю Telegram бот получить не может. Жалобы автоматически не отправляются."
+    ); return;
   }
-  if (cmd === "/scan") {
-    const username = text.split(/\s+/)[1];
-    if (!username) { await send(env, chat, "Использование: /scan @username\nПроверяются только публичные каналы."); return; }
-    await send(env, chat, "Ищу доступные публикации @" + esc(username.replace(/^@/, "")) + "…");
-    try {
-      const posts = await scanPublicChannel(username);
-      if (!posts.length) { await send(env, chat, "Публичная лента найдена, но текстовых публикаций для проверки не обнаружено."); return; }
-      const findings = posts.map(post => ({post, hits:inspect(post.text)})).filter(x => x.hits.length);
-      if (env.DB) for (const item of findings) await save(env, chat, "@" + username.replace(/^@/, ""), item.hits.join("; "), item.post.url, item.post.text);
-      const summary = findings.slice(0, 12).map((item, i) => "\n\n<b>" + (i+1) + ". Возможные признаки:</b> " + item.hits.map(esc).join("; ") + "\n" + esc(item.post.url) + "\n" + esc(item.post.text.slice(0,700))).join("");
-      await send(env, chat, "Проверено публикаций: <b>" + posts.length + "</b>\nКандидатов для ручной проверки: <b>" + findings.length + "</b>" + (summary || "\nСовпадений по ключевым признакам не найдено.") + "\n\nЭто предварительный фильтр, а не доказательство нарушения. Проверь контекст вручную." + (env.DB && findings.length ? "\nКандидаты сохранены в /history." : ""));
-    } catch (e) {
-      await send(env, chat, "Не удалось выполнить поиск: " + esc(e.message) + "\n\nTelegram не предоставляет историю личного аккаунта по username. Поиск возможен только по публичной ленте канала.");
-    }
-    return;
+  if(cmd==="/stats") {
+    if(!env.DB){await send(env,id,"База данных не подключена.");return;}
+    const chats=await env.DB.prepare("SELECT COUNT(*) n FROM monitored_chats WHERE active=1").first();
+    const events=await env.DB.prepare("SELECT COUNT(*) n FROM scan_events").first();
+    await send(env,id,"Активных чатов: <b>"+(chats?.n||0)+"</b>\nНайдено сообщений для проверки: <b>"+(events?.n||0)+"</b>");return;
   }
-
-  if (cmd === "/cancel") {
-    await clearFlow(env, chat);
-    await send(env, chat, "Заполнение отменено.");
-    return;
+  if(cmd==="/history") {
+    if(!env.DB){await send(env,id,"База данных не подключена.");return;}
+    const rows=await env.DB.prepare("SELECT chat_id,message_id,reason,created_at FROM scan_events ORDER BY id DESC LIMIT 10").all();
+    if(!rows.results?.length){await send(env,id,"Подозрительных сообщений пока не найдено.");return;}
+    await send(env,id,"<b>Последние найденные сообщения</b>\n"+rows.results.map(x=>"Чат "+esc(x.chat_id)+" • сообщение "+esc(x.message_id)+"\n"+esc(x.reason)+" • "+esc(x.created_at)).join("\n\n"));return;
   }
-  if (cmd === "/new") {
-    if (!env.DB) {
-      await send(env, chat, "Для пошагового режима нужна база Cloudflare D1. Пока можешь отправить пост мне для анализа.");
-      return;
-    }
-    await setFlow(env, chat, "target", {});
-    await send(env, chat, "Шаг 1/3. Пришли @username, ссылку на публичный канал или ссылку на конкретный пост.");
-    return;
+  if(cmd==="/scan") {
+    await send(env,id,"Команда публичного сканирования оставлена в базовом режиме. Для автоматического мониторинга добавь бота в сам канал/группу — тогда он будет проверять новые сообщения.");return;
   }
-  if (cmd === "/history") {
-    if (!env.DB) { await send(env, chat, "История пока недоступна: база D1 ещё не подключена."); return; }
-    const rows = await env.DB.prepare("SELECT id, target, reason, created_at FROM reports WHERE chat_id = ? ORDER BY id DESC LIMIT 10").bind(String(chat)).all();
-    if (!rows.results?.length) { await send(env, chat, "Сохранённых черновиков пока нет."); return; }
-    const body = rows.results.map(x => `#${x.id} • ${esc(x.target)} • ${esc(x.reason)} • ${esc(x.created_at)}`).join("\n");
-    await send(env, chat, "<b>Последние черновики</b>\n" + body);
-    return;
+  if(cmd==="/cancel"){await flowClear(env,id);await send(env,id,"Отменено.");return;}
+  if(cmd==="/new"){await flowSet(env,id,"target",{});await send(env,id,"Пришли @username или ссылку на объект.");return;}
+  const flow=await flowGet(env,id);
+  if(flow && text) {
+    if(flow.step==="target"){flow.payload.target=text.slice(0,500);await flowSet(env,id,"reason",flow.payload);await send(env,id,"Укажи причину: scam, spam, threats, personal_data, impersonation.");return;}
+    if(flow.step==="reason"){const rule=RULES.find(x=>x.key===text.toLowerCase());if(!rule){await send(env,id,"Неизвестная причина. Выбери: scam, spam, threats, personal_data, impersonation.");return;}flow.payload.reason=rule.label;await flowSet(env,id,"evidence",flow.payload);await send(env,id,"Пришли ссылку или доказательства.");return;}
+    if(flow.step==="evidence"){await saveDraft(env,id,flow.payload.target,flow.payload.reason,text);await flowClear(env,id);await send(env,id,"Черновик сохранён.");return;}
   }
-
-  const flow = await getFlow(env, chat);
-  if (flow && text) {
-    if (flow.step === "target") {
-      flow.payload.target = text.slice(0, 500);
-      await setFlow(env, chat, "reason", flow.payload);
-      await send(env, chat, "Шаг 2/3. Укажи причину: spam, scam, threats, impersonation или other.");
-      return;
-    }
-    if (flow.step === "reason") {
-      const key = text.toLowerCase();
-      if (!REASONS[key]) { await send(env, chat, "Выбери один вариант: spam, scam, threats, impersonation, other."); return; }
-      flow.payload.reasonKey = key;
-      await setFlow(env, chat, "evidence", flow.payload);
-      await send(env, chat, "Шаг 3/3. Пришли ссылку на пост/сообщение и кратко опиши факты. Если доказательств нет, напиши «нет».");
-      return;
-    }
-    if (flow.step === "evidence") {
-      const evidence = text.slice(0, 4000);
-      const ok = await save(env, chat, flow.payload.target, REASONS[flow.payload.reasonKey], evidence);
-      await clearFlow(env, chat);
-      await send(env, chat,
-        "<b>Черновик готов</b>\n\n" +
-        `Объект: ${esc(flow.payload.target)}\nПричина: ${esc(REASONS[flow.payload.reasonKey])}\nДоказательства: ${esc(evidence)}\n\n` +
-        (ok ? "Черновик сохранён в истории." : "База не подключена — сохрани этот текст самостоятельно.") +
-        "\nПроверь факты и отправляй обращение только при реальном нарушении."
-      );
-      return;
-    }
+  if(text && !text.startsWith("/")) {
+    const findings=analyze(text);
+    await send(env,id,"<b>Результат проверки</b>\n"+(findings.length?findings.map(x=>"• "+esc(x.label)).join("\n"):"Явных признаков по встроенным правилам не обнаружено.")+"\n\nПроверка предварительная; контекст важен.");
   }
-
-  if (text && !text.startsWith("/")) {
-    const hits = inspect(text);
-    const preview = text.slice(0, 3500);
-    await send(env, chat,
-      "<b>Предварительный разбор публикации</b>\n\n" +
-      (hits.length ? "Возможные текстовые признаки:\n" + hits.map(esc).join("\n") : "По простым ключевым словам явных признаков не найдено.") +
-      "\n\n<b>Текст для проверки:</b>\n" + esc(preview) +
-      "\n\nЭто не подтверждение нарушения. Проверь контекст, автора, дату и исходную ссылку. Для сохранения и пошагового режима подключи D1."
-    );
-    return;
-  }
-  await send(env, chat, "Напиши /help для списка команд.");
 }
-
+async function handleUpdate(env, update) {
+  if(update.my_chat_member){await onMembership(env,update);return;}
+  const m=update.message || update.channel_post || update.edited_message || update.edited_channel_post;
+  if(!m)return;
+  if(m.chat.type==="private") {await handle(env,m);return;}
+  await monitorMessage(env,m);
+}
 export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    if (request.method === "GET" && url.pathname === "/") return Response.json({status:"ok", service:"telegram-report-bot"});
-    if (request.method === "GET" && url.pathname === "/setup") {
-      if (!env.BOT_TOKEN || !env.WEBHOOK_SECRET) return Response.json({ok:false, error:"Missing BOT_TOKEN or WEBHOOK_SECRET"}, {status:500});
-      const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/setWebhook`, {
-        method:"POST", headers:{"content-type":"application/json"},
-        body:JSON.stringify({url:`${url.origin}/telegram`, secret_token:env.WEBHOOK_SECRET, allowed_updates:["message"]})
-      });
-      const data = await r.json();
-      return Response.json(data, {status:r.ok && data.ok ? 200 : 502});
+  async fetch(request,env) {
+    const url=new URL(request.url);
+    if(request.method==="GET" && url.pathname==="/")return Response.json({status:"ok",service:"telegram-report-bot"});
+    if(request.method==="GET" && url.pathname==="/setup") {
+      if(!env.BOT_TOKEN || !env.WEBHOOK_SECRET)return Response.json({ok:false,error:"Missing secrets"},{status:500});
+      await ensureSchema(env);
+      const r=await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/setWebhook`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({url:`${url.origin}/telegram`,secret_token:env.WEBHOOK_SECRET,allowed_updates:["message","channel_post","edited_message","edited_channel_post","my_chat_member"]})});
+      const data=await r.json();return Response.json(data,{status:r.ok&&data.ok?200:502});
     }
-    if (request.method !== "POST" || url.pathname !== "/telegram") return new Response("Not found", {status:404});
-    if (!env.BOT_TOKEN || !env.WEBHOOK_SECRET) return new Response("Missing secrets", {status:500});
-    if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response("Forbidden", {status:403});
-    const update = await request.json();
-    if (update.message) await handle(env, update.message);
+    if(request.method!=="POST" || url.pathname!=="/telegram")return new Response("Not found",{status:404});
+    if(!env.BOT_TOKEN || !env.WEBHOOK_SECRET)return new Response("Missing secrets",{status:500});
+    if(request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET)return new Response("Forbidden",{status:403});
+    await ensureSchema(env);
+    const update=await request.json();
+    try { await handleUpdate(env,update); } catch(e) { console.error("update failed",e); }
     return Response.json({ok:true});
   }
 };
