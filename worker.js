@@ -60,6 +60,31 @@ function inspect(text) {
 function extractText(message) {
   return message.text || message.caption || "";
 }
+
+function decodeHtml(s) {
+  return s.replace(/&amp;/g, "&").replace(/&quot;/g, String.fromCharCode(34))
+    .replace(/&#39;|&#x27;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ");
+}
+function stripHtml(s) {
+  return decodeHtml(s.replace(/<br\s*\/?>/gi, "\n").replace(/<\/div>/gi, "\n").replace(/<[^>]*>/g, ""))
+    .replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+}
+async function scanPublicChannel(username) {
+  const name = username.replace(/^@/, "").trim();
+  if (!/^[A-Za-z0-9_]{5,32}$/.test(name)) throw new Error("Неверный username.");
+  const response = await fetch("https://t.me/s/" + encodeURIComponent(name), {headers: {"user-agent":"Mozilla/5.0"}});
+  if (!response.ok) throw new Error("Публичная страница недоступна (HTTP " + response.status + ").");
+  const html = await response.text();
+  if (!html.includes("tgme_widget_message")) throw new Error("Не нашёл публичную ленту. Это может быть личный аккаунт, закрытый канал или username не существует.");
+  const posts = [];
+  const re = /<div class="tgme_widget_message_wrap[^"]*"[^>]*>[\s\S]*?<div class="tgme_widget_message[^"]*"[^>]*data-post="([^"]+)"[\s\S]*?<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/g;
+  let m;
+  while ((m = re.exec(html)) !== null && posts.length < 40) {
+    const body = stripHtml(m[2]);
+    if (body) posts.push({url:"https://t.me/" + m[1], text:body});
+  }
+  return posts;
+}
 async function handle(env, m) {
   const chat = m.chat.id;
   const text = extractText(m).trim();
@@ -76,6 +101,23 @@ async function handle(env, m) {
     );
     return;
   }
+  if (cmd === "/scan") {
+    const username = text.split(/\s+/)[1];
+    if (!username) { await send(env, chat, "Использование: /scan @username\nПроверяются только публичные каналы."); return; }
+    await send(env, chat, "Ищу доступные публикации @" + esc(username.replace(/^@/, "")) + "…");
+    try {
+      const posts = await scanPublicChannel(username);
+      if (!posts.length) { await send(env, chat, "Публичная лента найдена, но текстовых публикаций для проверки не обнаружено."); return; }
+      const findings = posts.map(post => ({post, hits:inspect(post.text)})).filter(x => x.hits.length);
+      if (env.DB) for (const item of findings) await save(env, chat, "@" + username.replace(/^@/, ""), item.hits.join("; "), item.post.url, item.post.text);
+      const summary = findings.slice(0, 12).map((item, i) => "\n\n<b>" + (i+1) + ". Возможные признаки:</b> " + item.hits.map(esc).join("; ") + "\n" + esc(item.post.url) + "\n" + esc(item.post.text.slice(0,700))).join("");
+      await send(env, chat, "Проверено публикаций: <b>" + posts.length + "</b>\nКандидатов для ручной проверки: <b>" + findings.length + "</b>" + (summary || "\nСовпадений по ключевым признакам не найдено.") + "\n\nЭто предварительный фильтр, а не доказательство нарушения. Проверь контекст вручную." + (env.DB && findings.length ? "\nКандидаты сохранены в /history." : ""));
+    } catch (e) {
+      await send(env, chat, "Не удалось выполнить поиск: " + esc(e.message) + "\n\nTelegram не предоставляет историю личного аккаунта по username. Поиск возможен только по публичной ленте канала.");
+    }
+    return;
+  }
+
   if (cmd === "/cancel") {
     await clearFlow(env, chat);
     await send(env, chat, "Заполнение отменено.");
