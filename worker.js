@@ -116,10 +116,10 @@ function decodeHtml(s) {
   return String(s).replace(/&amp;/g,"&").replace(/&quot;/g,'"').replace(/&#39;|&#x27;/gi,"'").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&nbsp;/g," ");
 }
 function htmlText(s) {
-  return decodeHtml(String(s).replace(/<br\\s*\\/?\\s*>/gi,"\\n").replace(/<\\/(p|div|blockquote)>/gi,"\\n").replace(/<[^>]*>/g," ")).replace(/[ \\t]+/g," ").replace(/\\n\\s+/g,"\\n").trim();
+  return decodeHtml(String(s).replace(/<br\s*\/?\s*>/gi,"\n").replace(/<\/(p|div|blockquote)>/gi,"\n").replace(/<[^>]*>/g," ")).replace(/[ \t]+/g," ").replace(/\n\s+/g,"\n").trim();
 }
 async function scanPublicChannel(username) {
-  const name = username.replace(/^@/,"").replace(/^https?:\\/\\/(www\\.)?t\\.me\\//i,"").split(/[/?#]/)[0];
+  const name = username.replace(/^@/,"").replace(/^https?:\/\/(www\.)?t\.me\//i,"").split(/[/?#]/)[0];
   if (!/^[a-zA-Z0-9_]{5,32}$/.test(name)) throw new Error("Пришли публичный @username канала.");
   const res = await fetch("https://t.me/s/"+encodeURIComponent(name), {headers:{"user-agent":"Mozilla/5.0"}});
   if (!res.ok) throw new Error("Публичная страница канала недоступна (HTTP "+res.status+"). Это не доказывает удаление: канал может быть закрыт или ограничен.");
@@ -127,11 +127,11 @@ async function scanPublicChannel(username) {
   if (/tgme_page_icon_photo|tgme_page_title/.test(html) === false || /If you have Telegram, you can contact/.test(html) && !/tgme_widget_message_wrap/.test(html)) {
     throw new Error("Не удалось прочитать публичную ленту. Возможно, это личный аккаунт, закрытая группа или канал.");
   }
-  const blocks = [...html.matchAll(/<div[^>]*class="[^"]*tgme_widget_message_wrap[^"]*"[^>]*>[\\s\\S]*?(?=<div[^>]*class="[^"]*tgme_widget_message_wrap|<\\/section>|$)/gi)].map(x=>x[0]).slice(-50);
+  const blocks = [...html.matchAll(/<div[^>]*class="[^"]*tgme_widget_message_wrap[^"]*"[^>]*>[\s\S]*?(?=<div[^>]*class="[^"]*tgme_widget_message_wrap|<\/section>|$)/gi)].map(x=>x[0]).slice(-50);
   const posts = [];
   for (const block of blocks) {
-    const post = block.match(/data-post="([^"]+)"/i)?.[1] || block.match(/href="https?:\\/\\/t\\.me\\/([a-zA-Z0-9_]+\\/\\d+)"/i)?.[1];
-    const raw = [...block.matchAll(/<div[^>]*class="[^"]*tgme_widget_message_text[^"]*"[^>]*>([\\s\\S]*?)<\\/div>/gi)].map(x=>htmlText(x[1])).join("\\n");
+    const post = block.match(/data-post="([^"]+)"/i)?.[1] || block.match(/href="https?:\/\/t\.me\/([a-zA-Z0-9_]+\/\d+)"/i)?.[1];
+    const raw = [...block.matchAll(/<div[^>]*class="[^"]*tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/gi)].map(x=>htmlText(x[1])).join("\n");
     if (post && raw) posts.push({post,text:raw});
   }
   if (!posts.length) throw new Error("Публичные текстовые публикации не найдены. Канал может быть пустым, закрытым или недоступным для предпросмотра.");
@@ -149,10 +149,10 @@ async function runPublicScan(env, userId, target) {
       .bind("@"+name,String(messageId),reason,post.text.slice(0,12000),new Date().toISOString()).run();
     findings.push({post:post.post,text:post.text,reason});
   }
-  let out = "<b>Проверка публичного канала @"+esc(name)+"</b>\\nПроверено публикаций: <b>"+posts.length+"</b>\\nНайдено сообщений для ручной проверки: <b>"+findings.length+"</b>";
-  for (const x of findings.slice(0,8)) out += "\\n\\n<b>"+esc(x.reason)+"</b>\\n"+esc(x.text.slice(0,500))+"\\nhttps://t.me/"+esc(x.post);
-  if (findings.length > 8) out += "\\n\\nЕщё совпадений: "+(findings.length-8)+" (сохранены в истории).";
-  out += "\\n\\nПроверена только доступная публичная лента (до 50 последних постов). Это поиск признаков по правилам, не полный архив и не окончательный вывод о нарушении.";
+  let out = "<b>Проверка публичного канала @"+esc(name)+"</b>\nПроверено публикаций: <b>"+posts.length+"</b>\nНайдено сообщений для ручной проверки: <b>"+findings.length+"</b>";
+  for (const x of findings.slice(0,8)) out += "\n\n<b>"+esc(x.reason)+"</b>\n"+esc(x.text.slice(0,500))+"\nhttps://t.me/"+esc(x.post);
+  if (findings.length > 8) out += "\n\nЕщё совпадений: "+(findings.length-8)+" (сохранены в истории).";
+  out += "\n\nПроверена только доступная публичная лента (до 50 последних постов). Это поиск признаков по правилам, не полный архив и не окончательный вывод о нарушении.";
   await send(env,userId,out);
 }
 \nasync function handle(env,m) {
@@ -180,8 +180,8 @@ async function runPublicScan(env, userId, target) {
     await send(env,id,"<b>Последние найденные сообщения</b>\n"+rows.results.map(x=>"Чат "+esc(x.chat_id)+" • сообщение "+esc(x.message_id)+"\n"+esc(x.reason)+" • "+esc(x.created_at)).join("\n\n"));return;
   }
   if(cmd==="/scan") {
-    const target=text.split(/\\s+/)[1];
-    if(!target){await send(env,id,"Использование: /scan @username\\nРаботает с публичными каналами, без добавления бота.");return;}
+    const target=text.split(/\s+/)[1];
+    if(!target){await send(env,id,"Использование: /scan @username\nРаботает с публичными каналами, без добавления бота.");return;}
     await send(env,id,"Проверяю доступную публичную ленту @"+esc(target.replace(/^@/,""))+"…");
     try { await runPublicScan(env,id,target); } catch(e) { await send(env,id,"Не удалось выполнить проверку: "+esc(e.message)); }
     return;
