@@ -162,7 +162,7 @@ async function runPublicScan(env, userId, target) {
     await send(env,id,
       "<b>Бот мониторинга Telegram</b>\n\n"+
       "Добавь меня в группу или канал (в канале — администратором). Я буду проверять каждое новое текстовое сообщение и присылать владельцу бота найденные признаки.\n\n"+
-      "/history — последние найденные случаи\n/stats — статистика мониторинга\n/scan @username — проверка доступной публичной ленты\n"+
+      "/history — последние найденные случаи\n/stats — статистика мониторинга\n/scan @username — поиск по публичной ленте без вступления\n"+
       "В группах для получения всех сообщений отключи Privacy Mode через BotFather или выдай боту права администратора.\n\n"+
       "Анализ эвристический, не полноценный ИИ: возможны пропуски и ложные срабатывания. Старую историю Telegram бот получить не может. Жалобы автоматически не отправляются."
     ); return;
@@ -180,7 +180,11 @@ async function runPublicScan(env, userId, target) {
     await send(env,id,"<b>Последние найденные сообщения</b>\n"+rows.results.map(x=>"Чат "+esc(x.chat_id)+" • сообщение "+esc(x.message_id)+"\n"+esc(x.reason)+" • "+esc(x.created_at)).join("\n\n"));return;
   }
   if(cmd==="/scan") {
-    await send(env,id,"Команда публичного сканирования оставлена в базовом режиме. Для автоматического мониторинга добавь бота в сам канал/группу — тогда он будет проверять новые сообщения.");return;
+    const target=text.split(/\\s+/)[1];
+    if(!target){await send(env,id,"Использование: /scan @username\\nРаботает с публичными каналами, без добавления бота.");return;}
+    await send(env,id,"Проверяю доступную публичную ленту @"+esc(target.replace(/^@/,""))+"…");
+    try { await runPublicScan(env,id,target); } catch(e) { await send(env,id,"Не удалось выполнить проверку: "+esc(e.message)); }
+    return;
   }
   if(cmd==="/cancel"){await flowClear(env,id);await send(env,id,"Отменено.");return;}
   if(cmd==="/new"){await flowSet(env,id,"target",{});await send(env,id,"Пришли @username или ссылку на объект.");return;}
